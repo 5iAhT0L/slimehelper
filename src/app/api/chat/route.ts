@@ -59,6 +59,60 @@ You are deeply knowledgeable about ALL Slimefun4 features including:
 
 Always be accurate. If you're unsure about something, say so and suggest checking the official Slimefun wiki at https://github.com/Slimefun/Slimefun4/wiki`;
 
+const PREFERRED_FREE_MODELS = [
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "nvidia/nemotron-3.5-lightning:free",
+  "nvidia/nemotron-3.5-super-vl:free",
+];
+
+const MODEL_CACHE_TTL_MS = 60 * 60 * 1000;
+let cachedDiscoveredModels: { models: string[]; fetchedAt: number } | null = null;
+
+async function getCandidateModels(): Promise<string[]> {
+  const now = Date.now();
+  if (
+    cachedDiscoveredModels &&
+    now - cachedDiscoveredModels.fetchedAt < MODEL_CACHE_TTL_MS
+  ) {
+    return cachedDiscoveredModels.models;
+  }
+
+  let liveFreeModels: string[] = [];
+  try {
+    const res = await fetch("https://openrouter.ai/api/v1/models", {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      liveFreeModels = (json?.data || [])
+        .filter(
+          (m: any) =>
+            typeof m?.id === "string" &&
+            m.id.endsWith(":free") &&
+            !m.id.includes("embed") &&
+            m.architecture?.output_modalities?.includes("text"),
+        )
+        .map((m: any) => m.id);
+    }
+  } catch {
+    // Fallback to preferred list + openrouter/free if model catalog fetch fails
+  }
+
+  const combined = Array.from(
+    new Set([
+      ...(liveFreeModels.length > 0
+        ? PREFERRED_FREE_MODELS.filter((m) => liveFreeModels.includes(m))
+        : PREFERRED_FREE_MODELS),
+      ...liveFreeModels,
+      ...PREFERRED_FREE_MODELS,
+      "openrouter/free",
+    ]),
+  ).slice(0, 8);
+
+  cachedDiscoveredModels = { models: combined, fetchedAt: now };
+  return combined;
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body: ChatRequest = await req.json();
@@ -79,17 +133,24 @@ export async function POST(req: NextRequest) {
           ? "\nUser Level: Advanced. Be technical."
           : "";
 
-    // Save user message
+    // Save user message (best-effort; chat still works if Supabase is paused/unavailable)
     const userMsgId = `msg_${Date.now()}_user`;
+    const admin = supabaseAdmin();
 
-    await supabaseAdmin().from("messages").insert({
-      id: userMsgId,
-      session_id: sessionId,
-      user_id: userId,
-      role: "user",
-      content: message,
-      created_at: new Date().toISOString(),
-    });
+    if (admin) {
+      try {
+        await admin.from("messages").insert({
+          id: userMsgId,
+          session_id: sessionId,
+          user_id: userId,
+          role: "user",
+          content: message,
+          created_at: new Date().toISOString(),
+        });
+      } catch (dbErr) {
+        console.warn("Supabase user message insert skipped:", dbErr);
+      }
+    }
 
     // OpenRouter messages
     const messages: any[] = [
@@ -109,17 +170,31 @@ export async function POST(req: NextRequest) {
       },
     ];
 
+    const candidateModels = await getCandidateModels();
     let completion;
+    let lastError: any;
 
-    try {
-      completion = await openrouter.chat.completions.create({
-        model: "google/gemma-4-26b-a4b-it:free",
-        messages,
-      });
-    } catch (error: any) {
-      console.error("OpenRouter Error:", error);
+    for (const model of candidateModels) {
+      try {
+        const result = await openrouter.chat.completions.create(
+          {
+            model,
+            messages,
+          },
+          { timeout: 25000 },
+        );
+        if (result.choices?.[0]?.message?.content) {
+          completion = result;
+          break;
+        }
+      } catch (error: any) {
+        lastError = error;
+        console.error(`OpenRouter Error (${model}):`, error);
+      }
+    }
 
-      if (error.status === 429) {
+    if (!completion) {
+      if (lastError?.status === 429) {
         return NextResponse.json(
           {
             error:
@@ -141,31 +216,37 @@ export async function POST(req: NextRequest) {
       completion.choices?.[0]?.message?.content ??
       "Sorry, I couldn't generate a response.";
 
-    // Save assistant message
+    // Save assistant message (best-effort)
     const asstMsgId = `msg_${Date.now()}_asst`;
 
-    await supabaseAdmin().from("messages").insert({
-      id: asstMsgId,
-      session_id: sessionId,
-      user_id: userId,
-      role: "assistant",
-      content: assistantMessage,
-      created_at: new Date().toISOString(),
-    });
+    if (admin) {
+      try {
+        await admin.from("messages").insert({
+          id: asstMsgId,
+          session_id: sessionId,
+          user_id: userId,
+          role: "assistant",
+          content: assistantMessage,
+          created_at: new Date().toISOString(),
+        });
 
-    // Update session title
-    const sessionTitle =
-      history.length === 0
-        ? message.substring(0, 60) + (message.length > 60 ? "..." : "")
-        : undefined;
+        // Update session title
+        const sessionTitle =
+          history.length === 0
+            ? message.substring(0, 60) + (message.length > 60 ? "..." : "")
+            : undefined;
 
-    await supabaseAdmin()
-      .from("chat_sessions")
-      .update({
-        updated_at: new Date().toISOString(),
-        ...(sessionTitle && { title: sessionTitle }),
-      })
-      .eq("id", sessionId);
+        await admin
+          .from("chat_sessions")
+          .update({
+            updated_at: new Date().toISOString(),
+            ...(sessionTitle && { title: sessionTitle }),
+          })
+          .eq("id", sessionId);
+      } catch (dbErr) {
+        console.warn("Supabase assistant message save skipped:", dbErr);
+      }
+    }
 
     return NextResponse.json({
       message: assistantMessage,

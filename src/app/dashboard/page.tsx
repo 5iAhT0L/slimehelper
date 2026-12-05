@@ -15,6 +15,55 @@ import WelcomeScreen from "@/components/chat/WelcomeScreen";
 import TypingIndicator from "@/components/chat/TypingIndicator";
 import ParticleBackground from "@/components/ui/ParticleBackground";
 
+const SESSIONS_KEY = (uid: string) => `slimehelper:sessions:${uid}`;
+const MESSAGES_KEY = (sid: string) => `slimehelper:messages:${sid}`;
+
+function readLocalSessions(uid: string): ChatSession[] {
+  try {
+    const raw = localStorage.getItem(SESSIONS_KEY(uid));
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalSessions(uid: string, list: ChatSession[]) {
+  try {
+    localStorage.setItem(SESSIONS_KEY(uid), JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readLocalMessages(sessionId: string): Message[] {
+  try {
+    const raw = localStorage.getItem(MESSAGES_KEY(sessionId));
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalMessages(sessionId: string, list: Message[]) {
+  try {
+    localStorage.setItem(MESSAGES_KEY(sessionId), JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function normalizeSession(s: any): ChatSession {
+  return {
+    id: s.id,
+    userId: s.userId || s.user_id || "",
+    title: s.title || "New Chat",
+    createdAt: s.createdAt || s.created_at || new Date().toISOString(),
+    updatedAt: s.updatedAt || s.updated_at || s.created_at || new Date().toISOString(),
+    messageCount: s.messageCount ?? s.message_count ?? 0,
+    level: s.level || "auto",
+  };
+}
+
 export default function DashboardPage() {
   const { user, loading, logout } = useAuth();
   const router = useRouter();
@@ -44,32 +93,43 @@ export default function DashboardPage() {
     try {
       const res = await fetch(`/api/auth/sessions?userId=${user.uid}`);
       const data = await res.json();
-      setSessions(data.sessions || []);
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to fetch sessions");
+      }
+      const normalized = (data.sessions || []).map(normalizeSession);
+      setSessions(normalized);
+      writeLocalSessions(user.uid, normalized);
     } catch {
-      console.error("Failed to fetch sessions");
+      // Fallback to browser storage if database is paused/unreachable
+      setSessions(readLocalSessions(user.uid));
     }
   };
 
   const fetchMessages = async (sessionId: string) => {
+    if (sessionId.startsWith("local_")) {
+      setMessages(readLocalMessages(sessionId));
+      return;
+    }
     try {
       const res = await fetch(`/api/auth/messages?sessionId=${sessionId}`);
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to fetch messages");
+      }
       const mapped = (data.messages || []).map((m: any) => ({
         ...m,
-        createdAt: m.created_at,
-        sessionId: m.session_id,
+        createdAt: m.createdAt || m.created_at,
+        sessionId: m.sessionId || m.session_id,
       }));
-
-      console.log(mapped);
-
       setMessages(mapped);
+      writeLocalMessages(sessionId, mapped);
     } catch {
-      console.error("Failed to fetch messages");
+      setMessages(readLocalMessages(sessionId));
     }
   };
 
-  const handleNewChat = async () => {
-    if (!user) return;
+  const createSession = useCallback(async (): Promise<ChatSession | null> => {
+    if (!user) return null;
     try {
       const res = await fetch("/api/auth/sessions", {
         method: "POST",
@@ -77,14 +137,43 @@ export default function DashboardPage() {
         body: JSON.stringify({ userId: user.uid, level }),
       });
       const data = await res.json();
-      const session = data.session;
-      setSessions((prev) => [session, ...prev]);
-      setCurrentSessionId(session.id);
-      setMessages([]);
-      setSidebarOpen(false);
+      if (res.ok && data?.session?.id) {
+        const session = normalizeSession(data.session);
+        setSessions((prev) => {
+          const next = [session, ...prev];
+          writeLocalSessions(user.uid, next);
+          return next;
+        });
+        return session;
+      }
     } catch {
-      toast.error("Failed to create new chat");
+      // Fall through to local session
     }
+
+    const now = new Date().toISOString();
+    const localSession: ChatSession = {
+      id: `local_${generateId()}`,
+      userId: user.uid,
+      title: "New Chat",
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0,
+      level,
+    };
+    setSessions((prev) => {
+      const next = [localSession, ...prev];
+      writeLocalSessions(user.uid, next);
+      return next;
+    });
+    return localSession;
+  }, [user, level]);
+
+  const handleNewChat = async () => {
+    const session = await createSession();
+    if (!session) return;
+    setCurrentSessionId(session.id);
+    setMessages([]);
+    setSidebarOpen(false);
   };
 
   const handleSelectSession = async (id: string) => {
@@ -95,17 +184,30 @@ export default function DashboardPage() {
   };
 
   const handleDeleteSession = async (id: string) => {
-    try {
-      await fetch(`/api/auth/sessions?sessionId=${id}`, { method: "DELETE" });
-      setSessions((prev) => prev.filter((s) => s.id !== id));
-      if (currentSessionId === id) {
-        setCurrentSessionId(null);
-        setMessages([]);
+    if (!id.startsWith("local_")) {
+      try {
+        await fetch(`/api/auth/sessions?sessionId=${id}`, {
+          method: "DELETE",
+        });
+      } catch {
+        // Still remove locally if DB is unavailable
       }
-      toast.success("Chat deleted");
-    } catch {
-      toast.error("Failed to delete chat");
     }
+    try {
+      localStorage.removeItem(MESSAGES_KEY(id));
+    } catch {
+      // Ignore
+    }
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      if (user) writeLocalSessions(user.uid, next);
+      return next;
+    });
+    if (currentSessionId === id) {
+      setCurrentSessionId(null);
+      setMessages([]);
+    }
+    toast.success("Chat deleted");
   };
 
   const handleSendMessage = useCallback(
@@ -114,15 +216,12 @@ export default function DashboardPage() {
 
       let sessionId = currentSessionId;
       if (!sessionId) {
-        // Auto-create session
-        const res = await fetch("/api/auth/sessions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ userId: user.uid, level }),
-        });
-        const data = await res.json();
-        sessionId = data.session.id;
-        setSessions((prev) => [data.session, ...prev]);
+        const created = await createSession();
+        if (!created) {
+          toast.error("Failed to create chat session");
+          return;
+        }
+        sessionId = created.id;
         setCurrentSessionId(sessionId);
       }
 
@@ -133,7 +232,9 @@ export default function DashboardPage() {
         createdAt: new Date().toISOString(),
         sessionId: sessionId!,
       };
-      setMessages((prev) => [...prev, userMsg]);
+      const updatedWithUser = [...messages, userMsg];
+      setMessages(updatedWithUser);
+      writeLocalMessages(sessionId!, updatedWithUser);
       setAiLoading(true);
 
       try {
@@ -168,22 +269,25 @@ export default function DashboardPage() {
           sessionId: sessionId!,
         };
 
-        setMessages((prev) => [...prev, aiMsg]);
+        const updatedWithAi = [...updatedWithUser, aiMsg];
+        setMessages(updatedWithAi);
+        writeLocalMessages(sessionId!, updatedWithAi);
 
         // Update session title in sidebar after first message
-        if (messages.length === 0) {
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    title: content.substring(0, 60),
-                    updatedAt: new Date().toISOString(),
-                  }
-                : s,
-            ),
+        setSessions((prev) => {
+          const next = prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  title:
+                    messages.length === 0 ? content.substring(0, 60) : s.title,
+                  updatedAt: new Date().toISOString(),
+                }
+              : s,
           );
-        }
+          writeLocalSessions(user.uid, next);
+          return next;
+        });
       } catch (err: any) {
         console.error(err);
 
@@ -203,7 +307,7 @@ export default function DashboardPage() {
         setAiLoading(false);
       }
     },
-    [user, aiLoading, currentSessionId, messages, level],
+    [user, aiLoading, currentSessionId, messages, level, createSession],
   );
 
   const handleLogout = async () => {

@@ -19,9 +19,11 @@ export const googleProvider = new GoogleAuthProvider()
 
 // Analytics only runs in the browser (not during SSR)
 if (typeof window !== 'undefined') {
-  isSupported().then(yes => {
-    if (yes) getAnalytics(app)
-  })
+  isSupported()
+    .then(yes => {
+      if (yes) getAnalytics(app)
+    })
+    .catch(() => {})
 }
 
 export default app

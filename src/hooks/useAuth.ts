@@ -16,15 +16,19 @@ export function useAuth() {
       setUser(firebaseUser)
       setLoading(false)
 
-      // Sync user to Supabase on login
-      if (firebaseUser) {
-        await supabase.from('users').upsert({
-          id: firebaseUser.uid,
-          email: firebaseUser.email,
-          display_name: firebaseUser.displayName,
-          photo_url: firebaseUser.photoURL,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: 'id' })
+      // Sync user to Supabase on login (best-effort so auth still works if DB is paused)
+      if (firebaseUser && supabase) {
+        try {
+          await supabase.from('users').upsert({
+            id: firebaseUser.uid,
+            email: firebaseUser.email,
+            display_name: firebaseUser.displayName,
+            photo_url: firebaseUser.photoURL,
+            updated_at: new Date().toISOString(),
+          }, { onConflict: 'id' })
+        } catch {
+          // Ignore sync failure if Supabase is temporarily unavailable
+        }
       }
     })
     return () => unsubscribe()
